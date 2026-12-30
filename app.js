@@ -31,8 +31,13 @@ const MONTHS = [
   'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'
 ];
 
+const ACTIVE_YEARS = [2027, 2026];
+const currentYear = Number(new Intl.DateTimeFormat('en', {
+  timeZone: 'America/Fortaleza', year: 'numeric'
+}).format(new Date()));
+
 const state = {
-  selectedYear: 2026,
+  selectedYear: ACTIVE_YEARS.includes(currentYear) ? currentYear : ACTIVE_YEARS[0],
   selectedMonth: 'Janeiro',
   selectedDay: null,
   datas: [],
@@ -40,10 +45,11 @@ const state = {
   observacoes: {},
   activeDateIndex: 0,
   autoSaveTimer: null,
-  autoSaveInFlight: false,
-  pendingSaveAfterFlight: false,
+  saving: null,
+  pendingChanges: false,
   demoMode: new URLSearchParams(window.location.search).get('demo') === '1',
-  reportPassword: ''
+  reportPassword: '',
+  revision: null
 };
 
 const bridge = {
@@ -157,7 +163,7 @@ function init() {
 function renderYears() {
   const container = document.getElementById('yearSelector');
   container.innerHTML = '';
-  [2026, 2025].forEach(year => {
+  ACTIVE_YEARS.forEach(year => {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = `year-btn${year === state.selectedYear ? ' active' : ''}`;
@@ -256,6 +262,8 @@ function applyLoadedData(result) {
   state.datas = Array.isArray(result.datas) ? result.datas : [];
   state.statuses = result.statuses || {};
   state.observacoes = result.observacoes || {};
+  state.revision = result.revision;
+  state.pendingChanges = false;
   state.activeDateIndex = 0;
 }
 
@@ -299,7 +307,11 @@ function openEditor() {
   renderObservation();
 }
 
-function closeEditor() {
+async function closeEditor() {
+  window.clearTimeout(state.autoSaveTimer);
+  const saved = await saveChanges();
+  if (!saved && !window.confirm('Há alterações sem confirmação de salvamento. Fechar a ficha?')) return;
+  state.pendingChanges = false;
   setOverlay('editorOverlay', false);
 }
 
@@ -388,7 +400,8 @@ function getPayload() {
     year: state.selectedYear,
     datas: state.datas,
     statuses: state.statuses,
-    observacoes: state.observacoes
+    observacoes: state.observacoes,
+    revision: state.revision
   };
 }
 
@@ -397,65 +410,62 @@ function setAutosaveStatus(text) {
 }
 
 function queueAutoSave(text) {
+  state.pendingChanges = true;
   setAutosaveStatus(text || 'Alteração pendente');
   window.clearTimeout(state.autoSaveTimer);
-  state.autoSaveTimer = window.setTimeout(runAutoSave, 900);
+  state.autoSaveTimer = window.setTimeout(() => { saveChanges(); }, 900);
 }
 
-async function runAutoSave() {
+async function saveChanges(manual = false) {
+  if (manual) window.clearTimeout(state.autoSaveTimer);
   if (state.demoMode) {
     setAutosaveStatus('Demonstração: alteração mantida apenas nesta tela');
-    return;
+    state.pendingChanges = false;
+    return true;
   }
-  if (state.autoSaveInFlight) {
-    state.pendingSaveAfterFlight = true;
-    return;
+  if (state.saving) {
+    if (!await state.saving) return false;
+    if (!state.pendingChanges) return true;
+    return saveChanges(manual);
+  }
+  if (!state.pendingChanges) {
+    if (manual) showToast('A ficha está atualizada.');
+    return true;
   }
 
-  state.autoSaveInFlight = true;
   const button = document.getElementById('btnSalvarEditor');
   button.disabled = true;
-  setAutosaveStatus('Salvando no banco central...');
-
-  try {
-    const result = await bridge.call('salvarTudo', [getPayload()]);
-    if (!result || result.error) throw new Error(result && result.error ? result.error : 'Erro ao salvar.');
-    setAutosaveStatus(`Salvo no banco às ${result.savedAt || 'agora'}`);
-  } catch (error) {
-    setAutosaveStatus('Erro ao salvar');
-    showToast(error.message || 'Falha no salvamento automático.');
-  } finally {
-    state.autoSaveInFlight = false;
-    button.disabled = false;
-    if (state.pendingSaveAfterFlight) {
-      state.pendingSaveAfterFlight = false;
-      runAutoSave();
+  state.saving = (async () => {
+    // Keep edits made while the request is running for the next save.
+    state.pendingChanges = false;
+    setAutosaveStatus('Salvando a ficha...');
+    try {
+      const result = await bridge.call('salvarTudo', [getPayload()]);
+      if (!result?.success) throw new Error(result?.error || 'Erro ao salvar.');
+      state.revision = result.revision;
+      setAutosaveStatus(state.pendingChanges ? 'Alteração pendente' : `Salvo às ${result.savedAt || 'agora'}`);
+      if (manual && !state.pendingChanges) showToast('Ficha salva.');
+      return true;
+    } catch (error) {
+      state.pendingChanges = true;
+      window.clearTimeout(state.autoSaveTimer);
+      setAutosaveStatus('Erro ao salvar');
+      showToast(error.message || 'Falha no salvamento.');
+      return false;
     }
+  })();
+  try {
+    const saved = await state.saving;
+    state.saving = null;
+    if (saved && state.pendingChanges) return saveChanges(manual);
+    return saved;
+  } finally {
+    if (!state.saving) button.disabled = false;
   }
 }
 
-async function saveManually() {
-  window.clearTimeout(state.autoSaveTimer);
-  if (state.demoMode) {
-    setAutosaveStatus('Demonstração: alteração mantida apenas nesta tela');
-    showToast('No modo de demonstração os dados não são enviados.');
-    return;
-  }
-
-  const button = document.getElementById('btnSalvarEditor');
-  button.disabled = true;
-  setAutosaveStatus('Salvando manualmente...');
-  try {
-    const result = await bridge.call('salvarTudo', [getPayload()]);
-    if (!result || result.error) throw new Error(result && result.error ? result.error : 'Erro ao salvar.');
-    setAutosaveStatus(`Salvo no banco às ${result.savedAt || 'agora'}`);
-    showToast('Dados salvos no banco central.');
-  } catch (error) {
-    setAutosaveStatus('Erro ao salvar');
-    showToast(error.message || 'Falha ao salvar.');
-  } finally {
-    button.disabled = false;
-  }
+function saveManually() {
+  return saveChanges(true);
 }
 
 async function openReport() {

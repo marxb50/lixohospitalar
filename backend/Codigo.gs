@@ -30,6 +30,8 @@ const MESES = {
 };
 
 const NOMES_MESES = Object.keys(MESES);
+const ANOS_DE_REGISTRO = [2026, 2027];
+const MENSAGEM_CONFLITO = 'Esta ficha foi alterada por outra pessoa. Reabra a ficha para consultar os dados mais recentes.';
 
 function doGet(e) {
   const session = e && e.parameter ? String(e.parameter.bridgeSession || '') : '';
@@ -225,135 +227,176 @@ function gerarDatasDoMes(monthName, dayName, yearInput) {
   return dates;
 }
 
+function lerFicha_(monthName, dayName, year, statusData, obsData) {
+  const dates = gerarDatasDoMes(monthName, dayName, year);
+  const units = UNIDADES[dayName];
+  const statusByKey = new Map();
+  const obsByKey = new Map();
+
+  statusData.slice(1).forEach(row => {
+    const parsed = parseStatusRow(row);
+    if (!parsed || parsed.ano !== String(year)) return;
+    if (parsed.status === 'S' || parsed.status === 'N') {
+      statusByKey.set(statusKey(year, parsed.data, parsed.unidade), parsed.status);
+    }
+  });
+  obsData.slice(1).forEach(row => {
+    const parsed = parseObsRow(row);
+    if (!parsed || parsed.ano !== String(year)) return;
+    const note = String(parsed.obs || '');
+    if (note.trim()) obsByKey.set(obsKey(year, parsed.data), note);
+  });
+
+  const statuses = Object.fromEntries(units.map(unit => [
+    unit, dates.map(date => statusByKey.get(statusKey(year, date, unit)) || '')
+  ]));
+  const observacoes = Object.fromEntries(dates.map(date => [
+    date, obsByKey.get(obsKey(year, date)) || ''
+  ]));
+  const revision = sha256_(JSON.stringify([
+    year, monthName, dayName, dates, units.map(unit => statuses[unit]),
+    dates.map(date => observacoes[date])
+  ]));
+  return { success: true, datas: dates, unidades: units, statuses, observacoes, year, revision };
+}
+
+function tabelasHospitalar_() {
+  const db = abrirBanco();
+  const statusSheet = db.getSheetByName('Status_Coleta');
+  const obsSheet = db.getSheetByName('Observacoes_Diarias');
+  if (!statusSheet || !obsSheet || !statusSheet.getLastRow() || !obsSheet.getLastRow()) {
+    throw new Error('Abas do Hospitalar indisponíveis.');
+  }
+  return {
+    statusSheet, obsSheet,
+    statusData: statusSheet.getRange(1, 1, statusSheet.getLastRow(), 5).getValues(),
+    obsData: obsSheet.getRange(1, 1, obsSheet.getLastRow(), 4).getValues()
+  };
+}
+
 function getDadosSalvos(monthName, dayName, yearInput) {
+  let lock;
   try {
-    const year = parseInt(yearInput, 10) || 2026;
-    const dates = gerarDatasDoMes(monthName, dayName, year);
-    const units = UNIDADES[dayName] || [];
-    const context = garantirAbas();
-    const statusData = context.statusSheet.getDataRange().getValues();
-    const obsData = context.obsSheet.getDataRange().getValues();
-    const statuses = {};
-    const statusByKey = {};
-    const obsByKey = {};
-
-    units.forEach(unit => { statuses[unit] = Array(dates.length).fill(''); });
-
-    for (let index = 1; index < statusData.length; index += 1) {
-      const parsed = parseStatusRow(statusData[index]);
-      if (!parsed || parsed.ano !== String(year)) continue;
-      const key = statusKey(parsed.ano, parsed.data, parsed.unidade);
-      if (parsed.status === 'S' || parsed.status === 'N') statusByKey[key] = parsed.status;
-      else if (statusByKey[key] === undefined) statusByKey[key] = '';
-    }
-
-    units.forEach(unit => {
-      dates.forEach((date, index) => {
-        const value = statusByKey[statusKey(year, date, unit)];
-        if (value === 'S' || value === 'N') statuses[unit][index] = value;
-      });
-    });
-
-    for (let index = 1; index < obsData.length; index += 1) {
-      const parsed = parseObsRow(obsData[index]);
-      if (!parsed || parsed.ano !== String(year)) continue;
-      const key = obsKey(parsed.ano, parsed.data);
-      if (String(parsed.obs || '').trim()) obsByKey[key] = parsed.obs;
-      else if (obsByKey[key] === undefined) obsByKey[key] = '';
-    }
-
-    const observations = {};
-    dates.forEach(date => { observations[date] = obsByKey[obsKey(year, date)] || ''; });
-    escreverLog('LEITURA', 'Leitura concluída', year, monthName, dayName);
-    return { success: true, datas: dates, unidades: units, statuses, observacoes: observations, year };
+    const year = Number(yearInput ?? 2026);
+    if (!Number.isInteger(year) || year < 2020 || year > 2100) throw new Error('Ano inválido.');
+    lock = LockService.getScriptLock();
+    lock.waitLock(15000);
+    const { statusData, obsData } = tabelasHospitalar_();
+    return lerFicha_(monthName, dayName, year, statusData, obsData);
   } catch (error) {
-    escreverLog('LEITURA_ERRO', error.message, yearInput, monthName, dayName);
-    return { error: `Erro ao ler dados: ${error.message}` };
+    return { error: 'Não foi possível carregar a ficha. Confira o período e tente novamente.' };
+  } finally {
+    if (lock?.hasLock()) lock.releaseLock();
   }
 }
 
+function validarGravacaoHospitalar_(payload) {
+  const year = Number(payload?.year);
+  if (!ANOS_DE_REGISTRO.includes(year)) throw new Error('Selecione 2026 ou 2027 para registrar.');
+  const { monthName, dayName, statuses, observacoes, revision } = payload;
+  const datas = gerarDatasDoMes(monthName, dayName, year);
+  const units = UNIDADES[dayName];
+  if (JSON.stringify(datas) !== JSON.stringify(payload.datas)) throw new Error('As datas da ficha mudaram. Reabra o período.');
+  if (!statuses || typeof statuses !== 'object' || Object.keys(statuses).length !== units.length ||
+      units.some(unit => !Array.isArray(statuses[unit]) || statuses[unit].length !== datas.length ||
+        statuses[unit].some(value => !['S', 'N', ''].includes(value)))) {
+    throw new Error('A ficha contém status inválidos.');
+  }
+  if (!observacoes || typeof observacoes !== 'object' || Array.isArray(observacoes) ||
+      Object.keys(observacoes).some(date => !datas.includes(date) ||
+        typeof observacoes[date] !== 'string' || observacoes[date].length > 5000)) {
+    throw new Error('A ficha contém uma observação inválida.');
+  }
+  if (!/^[0-9a-f]{64}$/.test(revision || '')) {
+    throw new Error('Recarregue o aplicativo antes de salvar esta ficha.');
+  }
+  const notes = Object.fromEntries(Object.entries(observacoes).map(([date, note]) => [date, note.trim() ? note : '']));
+  return { year, monthName, dayName, datas, units, statuses, observacoes: notes, revision };
+}
+
 function salvarTudo(payload) {
-  const lock = LockService.getScriptLock();
+  let lock;
   try {
+    const { year, monthName, dayName, datas, units, statuses, observacoes, revision } =
+      validarGravacaoHospitalar_(payload);
+    lock = LockService.getScriptLock();
     lock.waitLock(30000);
-    if (!payload) throw new Error('Payload vazio.');
 
-    const year = parseInt(payload.year, 10) || 2026;
-    const dates = Array.isArray(payload.datas) ? payload.datas : [];
-    const statuses = payload.statuses || {};
-    const observations = payload.observacoes || {};
-    if (!dates.length) throw new Error('Nenhuma data recebida para salvar.');
+    const { statusSheet, obsSheet, statusData, obsData } = tabelasHospitalar_();
+    const current = lerFicha_(monthName, dayName, year, statusData, obsData);
+    const changes = units.flatMap(unit => datas.flatMap((date, index) => {
+      const status = statuses[unit][index];
+      return status === current.statuses[unit][index] ? [] : [{ unit, date, status }];
+    }));
+    const notes = datas.filter(date => (observacoes[date] || '') !== current.observacoes[date]);
+    const unchanged = !changes.length && !notes.length;
+    if (!unchanged && revision !== current.revision) {
+      return { error: MENSAGEM_CONFLITO, code: 'REVISAO_HOSPITALAR' };
+    }
+    const savedAt = () => Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'HH:mm:ss');
+    // Requests repeated after a lost response are safe when their values already match.
+    if (unchanged) return { success: true, revision: current.revision, savedAt: savedAt() };
 
-    const context = garantirAbas();
-    const statusData = context.statusSheet.getDataRange().getValues();
-    const obsData = context.obsSheet.getDataRange().getValues();
     const statusRowsByKey = new Map();
-    const obsRowsByKey = new Map();
-
-    for (let index = 1; index < statusData.length; index += 1) {
-      const parsed = parseStatusRow(statusData[index]);
-      if (!parsed) continue;
-      const key = statusKey(parsed.ano, parsed.data, parsed.unidade);
+    statusData.slice(1).forEach((row, index) => {
+      const parsed = parseStatusRow(row);
+      if (!parsed || parsed.ano !== String(year)) return;
+      const key = statusKey(year, parsed.data, parsed.unidade);
       if (!statusRowsByKey.has(key)) statusRowsByKey.set(key, []);
-      statusRowsByKey.get(key).push(index + 1);
-    }
-
-    for (let index = 1; index < obsData.length; index += 1) {
-      const parsed = parseObsRow(obsData[index]);
-      if (!parsed) continue;
-      const key = obsKey(parsed.ano, parsed.data);
+      statusRowsByKey.get(key).push(index + 2);
+    });
+    const obsRowsByKey = new Map();
+    obsData.slice(1).forEach((row, index) => {
+      const parsed = parseObsRow(row);
+      if (!parsed || parsed.ano !== String(year)) return;
+      const key = obsKey(year, parsed.data);
       if (!obsRowsByKey.has(key)) obsRowsByKey.set(key, []);
-      obsRowsByKey.get(key).push(index + 1);
-    }
-
-    const statusAppends = [];
-    const obsAppends = [];
-
-    Object.keys(statuses).forEach(unit => {
-      const values = Array.isArray(statuses[unit]) ? statuses[unit] : [];
-      dates.forEach((date, index) => {
-        const status = String(values[index] || '').trim().toUpperCase();
-        const key = statusKey(year, date, unit);
-        const row = [buildStatusId(year, date, unit), String(year), String(date), String(unit), status];
-        const rows = statusRowsByKey.get(key) || [];
-        if (rows.length) {
-          rows.forEach(rowNumber => context.statusSheet.getRange(rowNumber, 1, 1, 5).setNumberFormat('@').setValues([row]));
-        } else {
-          statusAppends.push(row);
-        }
-      });
+      obsRowsByKey.get(key).push(index + 2);
     });
 
-    dates.forEach(date => {
-      const observation = String(observations[date] || '');
-      const key = obsKey(year, date);
-      const row = [buildObsId(year, date), String(year), String(date), observation];
-      const rows = obsRowsByKey.get(key) || [];
+    const statusAppends = [];
+    for (const { unit, date, status } of changes) {
+      const row = [buildStatusId(year, date, unit), String(year), date, unit, status];
+      const rows = statusRowsByKey.get(statusKey(year, date, unit)) || [];
       if (rows.length) {
-        rows.forEach(rowNumber => context.obsSheet.getRange(rowNumber, 1, 1, 4).setNumberFormat('@').setValues([row]));
+        rows.forEach(number => statusSheet.getRange(number, 1, 1, 5).setNumberFormat('@').setValues([row]));
+      } else {
+        statusAppends.push(row);
+      }
+    }
+    const obsAppends = [];
+    for (const date of notes) {
+      const note = observacoes[date] || '';
+      const literal = /^[=']/.test(note) ? "'" + note : note;
+      const row = [buildObsId(year, date), String(year), date, literal];
+      const rows = obsRowsByKey.get(obsKey(year, date)) || [];
+      if (rows.length) {
+        rows.forEach(number => obsSheet.getRange(number, 1, 1, 4).setNumberFormat('@').setValues([row]));
       } else {
         obsAppends.push(row);
       }
-    });
-
-    if (statusAppends.length) {
-      const start = context.statusSheet.getLastRow() + 1;
-      context.statusSheet.getRange(start, 1, statusAppends.length, 5).setNumberFormat('@').setValues(statusAppends);
     }
-    if (obsAppends.length) {
-      const start = context.obsSheet.getLastRow() + 1;
-      context.obsSheet.getRange(start, 1, obsAppends.length, 4).setNumberFormat('@').setValues(obsAppends);
-    }
-
+    appendHospitalar_(statusSheet, statusAppends, 5);
+    appendHospitalar_(obsSheet, obsAppends, 4);
     SpreadsheetApp.flush();
-    escreverLog('SALVAR', `Salvar concluído. statusNovos=${statusAppends.length}, obsNovas=${obsAppends.length}`, year, payload.monthName, payload.dayName);
-    return { success: true, savedAt: Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'HH:mm:ss') };
+
+    const actual = tabelasHospitalar_();
+    const saved = lerFicha_(monthName, dayName, year, actual.statusData, actual.obsData);
+    escreverLog('SALVAR', 'Ficha atualizada', year, monthName, dayName);
+    return { success: true, revision: saved.revision, savedAt: savedAt() };
   } catch (error) {
-    escreverLog('SALVAR_ERRO', error.message, payload && payload.year, payload && payload.monthName, payload && payload.dayName);
-    return { error: `Erro ao salvar: ${error.message}` };
+    return { error: error.message || 'Não foi possível salvar. Reabra a ficha para conferir os registros.' };
   } finally {
-    try { lock.releaseLock(); } catch (error) {}
+    if (lock?.hasLock()) lock.releaseLock();
   }
+}
+
+function appendHospitalar_(sheet, rows, width) {
+  if (!rows.length) return;
+  const last = sheet.getLastRow();
+  const overflow = last + rows.length - sheet.getMaxRows();
+  if (overflow > 0) sheet.insertRowsAfter(sheet.getMaxRows(), overflow);
+  sheet.getRange(last + 1, 1, rows.length, width).setNumberFormat('@').setValues(rows);
 }
 
 function calcularResumo(dates, statuses) {
