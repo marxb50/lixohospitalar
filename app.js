@@ -32,12 +32,12 @@ const MONTHS = [
 ];
 
 const ACTIVE_YEARS = [2026, 2027];
-const currentYear = Number(new Intl.DateTimeFormat('en', {
-  timeZone: 'America/Fortaleza', year: 'numeric'
-}).format(new Date()));
+const EDITABLE_YEARS = [2027];
+const DEFAULT_YEAR = 2027;
+const isYearEditable = (year = state.selectedYear) => EDITABLE_YEARS.includes(Number(year));
 
 const state = {
-  selectedYear: ACTIVE_YEARS.includes(currentYear) ? currentYear : ACTIVE_YEARS[0],
+  selectedYear: DEFAULT_YEAR,
   selectedMonth: 'Janeiro',
   selectedDay: null,
   datas: [],
@@ -169,9 +169,22 @@ function renderYears() {
     button.className = `year-btn${year === state.selectedYear ? ' active' : ''}`;
     button.textContent = String(year);
     button.setAttribute('aria-pressed', String(year === state.selectedYear));
+    if (!isYearEditable(year)) {
+      button.title = `${year} — somente relatório (edição bloqueada)`;
+      button.setAttribute('aria-label', `${year}, somente relatório`);
+    }
     button.addEventListener('click', () => setYear(year));
     container.appendChild(button);
   });
+  updateYearModeUI();
+}
+
+function updateYearModeUI() {
+  const help = document.querySelector('.selector-group-last .field-help');
+  if (!help) return;
+  help.textContent = isYearEditable()
+    ? 'Ao tocar no dia, a ficha de coleta será aberta.'
+    : `Ano ${state.selectedYear} encerrado para edição — disponível somente para consulta e relatórios.`;
 }
 
 function renderMonths() {
@@ -298,9 +311,15 @@ async function runHomeAction(action) {
 }
 
 function openEditor() {
+  const editable = isYearEditable();
   document.getElementById('editorTitle').textContent = `${state.selectedDay} • ${state.selectedMonth}`;
-  document.getElementById('editorSubtitle').textContent = `Ano ${state.selectedYear}`;
-  setAutosaveStatus('Dados carregados do banco central');
+  document.getElementById('editorSubtitle').textContent = editable
+    ? `Ano ${state.selectedYear}`
+    : `Ano ${state.selectedYear} · somente consulta (edição bloqueada)`;
+  setAutosaveStatus(editable ? 'Dados carregados do banco central' : `Somente consulta — edição bloqueada para ${state.selectedYear}`);
+  const saveBtn = document.getElementById('btnSalvarEditor');
+  saveBtn.hidden = !editable;
+  saveBtn.disabled = !editable;
   setOverlay('editorOverlay', true);
   renderDatesStrip();
   renderUnitList();
@@ -309,8 +328,10 @@ function openEditor() {
 
 async function closeEditor() {
   window.clearTimeout(state.autoSaveTimer);
-  const saved = await saveChanges();
-  if (!saved && !window.confirm('Há alterações sem confirmação de salvamento. Fechar a ficha?')) return;
+  if (isYearEditable()) {
+    const saved = await saveChanges();
+    if (!saved && !window.confirm('Há alterações sem confirmação de salvamento. Fechar a ficha?')) return;
+  }
   state.pendingChanges = false;
   setOverlay('editorOverlay', false);
 }
@@ -369,10 +390,14 @@ function renderUnitList() {
     button.type = 'button';
     button.className = 'status-main-btn';
     button.textContent = currentStatus || '—';
-    button.setAttribute('aria-label', `${unit}: ${statusLabel(currentStatus)}. Toque para alterar.`);
+    const editable = isYearEditable();
+    button.setAttribute('aria-label', editable
+      ? `${unit}: ${statusLabel(currentStatus)}. Toque para alterar.`
+      : `${unit}: ${statusLabel(currentStatus)} (somente leitura)`);
     if (currentStatus === 'S') button.classList.add('st-s');
     if (currentStatus === 'N') button.classList.add('st-n');
-    button.addEventListener('click', () => toggleStatus(unit, state.activeDateIndex));
+    if (editable) button.addEventListener('click', () => toggleStatus(unit, state.activeDateIndex));
+    else button.disabled = true;
 
     card.append(name, button);
     container.appendChild(card);
@@ -380,6 +405,7 @@ function renderUnitList() {
 }
 
 function toggleStatus(unit, index) {
+  if (!isYearEditable()) return;
   if (!state.statuses[unit]) state.statuses[unit] = Array(state.datas.length).fill('');
   const current = state.statuses[unit][index] || '';
   state.statuses[unit][index] = current === '' ? 'S' : current === 'S' ? 'N' : '';
@@ -389,8 +415,12 @@ function toggleStatus(unit, index) {
 
 function renderObservation() {
   const date = getActiveDate();
+  const editable = isYearEditable();
   document.getElementById('obsDateTag').textContent = date ? `Dia ${date}` : 'Dia';
-  document.getElementById('obsTextarea').value = date ? (state.observacoes[date] || '') : '';
+  const textarea = document.getElementById('obsTextarea');
+  textarea.value = date ? (state.observacoes[date] || '') : '';
+  textarea.readOnly = !editable;
+  textarea.placeholder = editable ? 'Digite observações ou peso líquido do dia...' : 'Somente consulta — edição bloqueada para este ano.';
 }
 
 function getPayload() {
@@ -410,6 +440,7 @@ function setAutosaveStatus(text) {
 }
 
 function queueAutoSave(text) {
+  if (!isYearEditable()) return;
   state.pendingChanges = true;
   setAutosaveStatus(text || 'Alteração pendente');
   window.clearTimeout(state.autoSaveTimer);
@@ -418,6 +449,11 @@ function queueAutoSave(text) {
 
 async function saveChanges(manual = false) {
   if (manual) window.clearTimeout(state.autoSaveTimer);
+  if (!isYearEditable()) {
+    state.pendingChanges = false;
+    if (manual) showToast(`Ano ${state.selectedYear} está liberado somente para consulta e relatórios.`);
+    return true;
+  }
   if (state.demoMode) {
     setAutosaveStatus('Demonstração: alteração mantida apenas nesta tela');
     state.pendingChanges = false;

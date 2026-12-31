@@ -30,7 +30,7 @@ const MESES = {
 };
 
 const NOMES_MESES = Object.keys(MESES);
-const ANOS_DE_REGISTRO = [2026, 2027];
+const ANOS_DE_REGISTRO = [2027];
 const MENSAGEM_CONFLITO = 'Esta ficha foi alterada por outra pessoa. Reabra a ficha para consultar os dados mais recentes.';
 
 function doGet(e) {
@@ -292,7 +292,7 @@ function getDadosSalvos(monthName, dayName, yearInput) {
 
 function validarGravacaoHospitalar_(payload) {
   const year = Number(payload?.year);
-  if (!ANOS_DE_REGISTRO.includes(year)) throw new Error('Selecione 2026 ou 2027 para registrar.');
+  if (!ANOS_DE_REGISTRO.includes(year)) throw new Error('Registros estão liberados apenas para 2027. 2026 e 2025 seguem disponíveis nos relatórios.');
   const { monthName, dayName, statuses, observacoes, revision } = payload;
   const datas = gerarDatasDoMes(monthName, dayName, year);
   const units = UNIDADES[dayName];
