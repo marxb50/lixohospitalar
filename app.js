@@ -31,7 +31,7 @@ const MONTHS = [
   'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'
 ];
 
-const ACTIVE_YEARS = [2027, 2026];
+const ACTIVE_YEARS = [2026, 2027];
 const currentYear = Number(new Intl.DateTimeFormat('en', {
   timeZone: 'America/Fortaleza', year: 'numeric'
 }).format(new Date()));
